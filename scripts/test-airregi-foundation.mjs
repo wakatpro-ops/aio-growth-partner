@@ -15,6 +15,7 @@ function load(file) {
   const code = ts.transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   new Function('require', 'module', 'exports', code)(name => {
     if (name === 'server-only') return {};
+    if (name === '@/lib/airregi/service') return load('lib/airregi/service.ts');
     if (name === '@/lib/supabase/admin') return { createSupabaseAdminClient() { databaseReads++; throw new Error('must not read database'); } };
     if (name === '@/lib/auth/server' || name === '@/lib/stores') return {};
     if (name.startsWith('.')) return load(resolve(dirname(file), `${name}.ts`));
@@ -95,6 +96,25 @@ assert.throws(()=>secrets.decryptAirRegiCredentials(cipher.slice(0,-8)+'tampered
 assert.equal(adapter.getAirRegiAdapter(),null);
 assert.throws(()=>adapter.requireAirRegiAdapter());
 assert.deepEqual(await service.runAirRegiSync(),{status:'awaiting_connection_setup',synced:0});
+const cron=load('app/api/cron/airregi-sync/route.ts');
+const trigger=(authorization='')=>cron.GET(new Request('https://example.test/api/cron/airregi-sync',{headers:{authorization}}));
+const savedCronSecret=process.env.CRON_SECRET;
+try {
+  delete process.env.CRON_SECRET;
+  assert.equal((await trigger('Bearer undefined')).status,401);
+  process.env.CRON_SECRET='synthetic-scheduler-fixture';
+  assert.equal((await trigger()).status,401);
+  assert.equal((await trigger('Bearer synthetic-scheduler-fixturE')).status,401);
+  const authorized=await trigger('Bearer synthetic-scheduler-fixture');
+  assert.equal(authorized.status,200);
+  assert.deepEqual(await authorized.json(),{status:'awaiting_connection_setup',synced:0});
+} finally {
+  if(savedCronSecret===undefined) delete process.env.CRON_SECRET;
+  else process.env.CRON_SECRET=savedCronSecret;
+}
+const cronConfig=JSON.parse(readFileSync('vercel.json','utf8')).crons;
+assert.deepEqual(cronConfig.filter(job=>job.path==='/api/cron/airregi-sync'),[{path:'/api/cron/airregi-sync',schedule:'*/5 * * * *'}]);
+console.log('PASS cron schedule, denied requests and authenticated disabled state');
 assert.equal(databaseReads,0);
 assert.equal(aiRules.salesFacts([{business_date:'2026-10-13',gross_amount:1100},{business_date:'2026-10-13',gross_amount:0,source_metadata:{air_regi_state:'void'}}]).count,1,'AI must not count cancelled receipts');
 const uncertainFacts=aiRules.salesFacts([{business_date:'2026-10-13',gross_amount:1100,source_metadata:{financial_details_status:'unconfirmed'}}]);
@@ -123,4 +143,26 @@ assert.deepEqual(savedPage.p_transactions,[verified]);
 assert.equal(savedPage.p_watermark,null);
 assert.equal(savedPage.p_cursor,'new');
 assert.equal(Date.parse(savedPage.p_gap.until),Date.parse(gap.until));
+const {readAirRegiBatch}=load('lib/airregi/history.ts');
+const batchInput={externalStoreId:page.externalStoreId,cursor:'start',watermark:null,credentials:{apiKey:'fixture',apiToken:'fixture'}};
+const empty=nextCursor=>({...page,transactions:[],nextCursor,watermark:null});
+const noWait={now:()=>0,pause:async()=>{}};
+let calls=[],checks=0;
+const sequence=(...data)=>({readPage:async input=>{calls.push(input.cursor);return data.shift()}});
+const recheck=async()=>{checks++};
+const batch=await readAirRegiBatch(sequence(empty('a'),empty('b'),page),batchInput,recheck,noWait);
+assert.deepEqual(calls,['start','a','b']);assert.equal(checks,2);
+assert.equal(batch.pages,3);assert.equal(Date.parse(batch.page.watermark),Date.parse(page.watermark));
+assert.equal((await readAirRegiBatch(sequence(empty('a')),batchInput,undefined,noWait)).pages,1);
+assert.equal((await readAirRegiBatch(sequence({...empty('a'),historyGap:gap}),batchInput,recheck,noWait)).pages,1);
+assert.equal((await readAirRegiBatch(sequence({...empty('a'),transactions:[sale]}),batchInput,recheck,noWait)).pages,1);
+await assert.rejects(readAirRegiBatch(sequence(empty('a'),empty('start')),batchInput,recheck,noWait),/cursor_did_not_advance/);
+await assert.rejects(readAirRegiBatch(sequence(empty('a'),{...page,externalStoreId:'wrong'}),batchInput,recheck,noWait),/store_mismatch/);
+calls=[];await assert.rejects(readAirRegiBatch(sequence(empty('a'),page),batchInput,async()=>{throw Error('revoked')},noWait),/revoked/);
+assert.deepEqual(calls,['start']);
+let tick=0;const timed=await readAirRegiBatch(sequence(empty('a'),page),batchInput,recheck,{now:()=>tick,pause:async()=>{tick=110001}});
+assert.equal(timed.page.nextCursor,'a');
+const bounded=await readAirRegiBatch(sequence(...Array.from({length:37},(_,i)=>empty('c'+i))),batchInput,recheck,noWait);
+assert.equal(bounded.pages,36);assert.equal(bounded.page.nextCursor,'c35');
+console.log('PASS bounded scheduled catch-up, empty pages, lease loss, cursor cycle, gaps, receipts, elapsed budget, manual single page');
 console.log('PASS Airレジ canonical validation, sale/refund/void, business date, cursor, reconciliation, tenant-bound encryption, disabled production adapter, sanitized errors');

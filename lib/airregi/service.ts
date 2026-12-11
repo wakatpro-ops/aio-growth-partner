@@ -6,7 +6,7 @@ import { getStore } from "@/lib/stores";
 import { getAirRegiAdapter, requireAirRegiAdapter } from "./adapter";
 import type { AirRegiAdapter, AirRegiCredentials } from "./contracts";
 import { encryptAirRegiCredentials, decryptAirRegiCredentials } from "./secrets";
-import { validateAirRegiPage } from "./normalize";
+import { readAirRegiBatch } from "./history";
 import { AirRegiBridgeError, airRegiScope } from "./bridge";
 
 type Database = NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
@@ -96,7 +96,7 @@ export async function transitionAirRegi(storeId: string, id: string, action: str
 
 /** Dependency injection is for synthetic tests only; never chosen by a request
  * parameter or env mock switch. Production calls only getAirRegiAdapter(). */
-export async function syncAirRegiConnection(db: Database, adapter: AirRegiAdapter, id: string) {
+export async function syncAirRegiConnection(db: Database, adapter: AirRegiAdapter, id: string, scheduled = false) {
   if (!adapter.specificationVersion || !Number.isInteger(adapter.minimumIntervalSeconds) || adapter.minimumIntervalSeconds < 60) throw new Error("invalid_adapter");
   const claimed = await db.rpc("claim_air_regi_sync", { p_id: id, p_spec: adapter.specificationVersion });
   if (claimed.error) throw new Error("sync_claim_failed");
@@ -109,14 +109,25 @@ export async function syncAirRegiConnection(db: Database, adapter: AirRegiAdapte
     if (connection.interval_seconds < adapter.minimumIntervalSeconds) throw new Error("invalid_provider_data");
     assertPaired(connection.store_id, connection.external_store_id);
     const credentials = decryptAirRegiCredentials(connection.encrypted_credentials, connection.organization_id, connection.store_id);
-    const input = await adapter.readPage({ credentials, externalStoreId: connection.external_store_id, cursor: connection.cursor, watermark: connection.watermark, signal: AbortSignal.timeout(20_000) });
-    const page = validateAirRegiPage(input, connection.external_store_id, connection.cursor, connection.watermark);
+    const recheck = async () => {
+      const lease = await db.from("air_regi_connections").select("authorized_by")
+        .eq("id", id).eq("lease_id", connection.lease_id).eq("store_id", connection.store_id)
+        .eq("organization_id", connection.organization_id).eq("external_store_id", connection.external_store_id)
+        .is("archived_at", null).in("status", ["active", "error"])
+        .gt("lease_until", new Date(Date.now() + 30_000).toISOString()).maybeSingle();
+      if (lease.error || !lease.data) throw new Error("lease_changed");
+      const owner = await db.rpc("air_regi_owner_allowed", { p_actor: lease.data.authorized_by, p_store: connection.store_id });
+      if (owner.error || owner.data !== true) throw new Error("authorization_changed");
+    };
+    const { page, pages } = await readAirRegiBatch(adapter, {
+      credentials, externalStoreId: connection.external_store_id, cursor: connection.cursor, watermark: connection.watermark
+    }, scheduled ? recheck : undefined);
     const result = await db.rpc("apply_air_regi_page_v3", {
       p_id: id, p_lease: connection.lease_id, p_external: page.externalStoreId,
       p_transactions: page.transactions, p_cursor: page.nextCursor, p_watermark: page.watermark, p_gap: page.historyGap ?? null
     });
     if (result.error) throw new Error("sync_failed");
-    return { status: "synced" as const, ...(result.data as { changed: number; has_more: boolean }) };
+    return { status: "synced" as const, pages, fetched: page.transactions.length, ...(result.data as { changed: number; has_more: boolean }) };
   } catch (error) {
     // Never retain raw provider errors, which can contain keys or customer data.
     const message = error instanceof Error ? error.message : "";
@@ -137,6 +148,8 @@ export async function runAirRegiSync() {
     .is("archived_at", null).in("store_id", allowed).in("status", ["active", "error"]).lte("next_sync_at", new Date().toISOString()).order("next_sync_at").limit(2);
   if (error) throw new Error("sync_connections_unavailable");
   const results = [];
-  for (const connection of data ?? []) results.push(await syncAirRegiConnection(db, adapter, connection.id));
-  return { status: "completed", synced: results.filter(result => result.status === "synced").length, failed: results.filter(result => result.status === "error").length };
+  for (const connection of data ?? []) results.push(await syncAirRegiConnection(db, adapter, connection.id, true));
+  const synced = results.filter(result => result.status === "synced");
+  return { status: "completed", synced: synced.length, failed: results.filter(result => result.status === "error").length,
+    pages: synced.reduce((n, result) => n + result.pages, 0), pending: synced.filter(result => result.has_more).length };
 }

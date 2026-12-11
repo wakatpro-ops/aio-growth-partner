@@ -29,7 +29,7 @@ function load(file) {
 const bridge=load('lib/airregi/bridge.ts'),adapter=load('lib/airregi/adapter.ts'),service=load('lib/airregi/service.ts');
 const actions=load('app/stores/[storeId]/settings/integrations/airregi/actions.ts');
 const keys=['AIRREGI_ENABLED','AIRREGI_EGRESS_APPROVED','AIRREGI_BRIDGE_URL','AIRREGI_BRIDGE_AUTH_SECRET','AIRREGI_TOKEN_ENCRYPTION_KEY','AIRREGI_TEST_STORE_IDS'];
-const envKeys=[...keys,'NEXT_PUBLIC_APP_URL','VERCEL_ENV','AIRREGI_PILOT_STORE_ID','AIRREGI_PILOT_EXTERNAL_ID'];
+const envKeys=[...keys,'NEXT_PUBLIC_APP_URL','VERCEL_ENV','AIRREGI_PILOT_STORE_ID','AIRREGI_PILOT_EXTERNAL_ID','CRON_SECRET'];
 const before=Object.fromEntries(envKeys.map(k=>[k,process.env[k]])), originalFetch=globalThis.fetch;
 const config={AIRREGI_ENABLED:'true',AIRREGI_EGRESS_APPROVED:'true',AIRREGI_BRIDGE_URL:'https://pos-worker.example.test/v1/air-regi',AIRREGI_BRIDGE_AUTH_SECRET:'synthetic-bridge-secret-'.repeat(3),AIRREGI_TOKEN_ENCRYPTION_KEY:'synthetic-encryption-key-'.repeat(3),AIRREGI_TEST_STORE_IDS:'11111111-1111-4111-8111-111111111111'};
 const credentials={apiKey:'synthetic-key',apiToken:'synthetic-token'},storeId='11111111-1111-4111-8111-111111111111';
@@ -79,6 +79,8 @@ try {
   delete process.env.AIRREGI_TEST_STORE_IDS;
   assert(!service.airRegiReadyForStore(storeId),'no partial pilot');
   process.env.AIRREGI_PILOT_EXTERNAL_ID='different';
+  assert.equal(adapter.getAirRegiAdapter(),null,'production must never use the staging relay route');
+  process.env.AIRREGI_BRIDGE_URL='https://pos-worker.example.test/v1/air-regi-production';
   await assert.rejects(()=>service.probeAirRegi(storeId,credentials),/store_mismatch/);
   await assert.rejects(()=>service.connectAirRegi(storeId,credentials,'synthetic-external'),/store_mismatch/);
   assert.equal(saved.length,2);
@@ -88,7 +90,45 @@ try {
   assert.equal((await service.probeAirRegi(storeId,credentials)).externalStoreId,'synthetic-external');
   process.env.VERCEL_ENV='preview';assert(!service.airRegiReadyForStore(storeId));
   process.env.VERCEL_ENV='production';process.env.NEXT_PUBLIC_APP_URL='https://staging.aioboost.jp';
+  assert.equal(adapter.getAirRegiAdapter(),null,'staging must never use the production relay route');
   assert(!service.airRegiReadyForStore(storeId),'pilot cannot run in staging');
+  // Exercise the real scheduled route with synthetic credentials, a simulated
+  // lease and an already saved checkpoint. No live database or POS requests.
+  process.env.NEXT_PUBLIC_APP_URL='https://app.aioboost.jp';
+  process.env.CRON_SECRET='synthetic-cron-test';
+  const route=load('app/api/cron/airregi-sync/route.ts');
+  const trigger=async()=>route.GET(new Request('https://example.test/api/cron/airregi-sync',
+    {headers:{authorization:'Bearer '+process.env.CRON_SECRET}}));
+  let external='synthetic-external',cursor='saved-position',watermark=null;
+  const events=[],reads=[],filters=[];
+  db.from=table=>{
+    assert.equal(table,'air_regi_connections');
+    return {select(){return this},is(){return this},in(key,values){if(key==='store_id')filters.push(values);return this},
+      lte(){return this},order(){return this},limit:async()=>({data:[{id:'c'}]})};
+  };
+  db.rpc=async(name,args)=>{
+    if(name==='claim_air_regi_sync')return {data:{id:'c',store_id:storeId,organization_id:'org',external_store_id:external,
+      cursor,watermark,interval_seconds:300,lease_id:'lease',encrypted_credentials:saved[0].p_ciphertext}};
+    if(name==='fail_air_regi_sync'){events.push(args.p_code);return {error:null};}
+    assert.equal(name,'apply_air_regi_page_v3');
+    assert.equal(args.p_lease,'lease');
+    cursor=args.p_cursor;watermark=args.p_watermark;events.push('applied');
+    return {data:{changed:0,has_more:Boolean(cursor)}};
+  };
+  globalThis.fetch=async(url,options)=>{
+    assert.equal(url,process.env.AIRREGI_BRIDGE_URL);
+    const body=JSON.parse(options.body);
+    reads.push([body.cursor,body.watermark]);
+    return response({externalStoreId:external,transactions:[],nextCursor:null,
+      watermark:reads.length===1?'2026-12-11T00:00:00Z':'2026-12-11T00:05:00Z'});
+  };
+  for(let i=0;i<2;i++)assert.deepEqual(await (await trigger()).json(),{status:'completed',synced:1,failed:0,pages:1,pending:0});
+  external='wrong-store';
+  assert.deepEqual(await (await trigger()).json(),{status:'completed',synced:0,failed:1,pages:0,pending:0});
+  assert.deepEqual(filters,[[storeId],[storeId],[storeId]]);
+  assert.deepEqual(events,['applied','applied','store_mismatch']);
+  assert.deepEqual(reads,[['saved-position',null],[null,'2026-12-11T00:00:00.000Z']]);
+  console.log('PASS authenticated production-path scheduler, single-store filter, resume, delta and blocked mismatched connection');
   console.log('PASS disabled readiness gates, HTTPS/no redirects, bounded/sanitized responses, owner-before-transfer, explicit consent, re-probe and encrypted save');
 } finally {
   globalThis.fetch=originalFetch;

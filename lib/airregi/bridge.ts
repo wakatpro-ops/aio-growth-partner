@@ -41,7 +41,9 @@ export function bridgeConfiguration() {
   if (!secret || secret.length < 32 || !encryptionKey || encryptionKey.length < 32) return null;
   try {
     const url = new URL(process.env.AIRREGI_BRIDGE_URL ?? "");
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/v1/air-regi" || !url.hostname.includes(".") || /^[\d.:\[\]]+$/u.test(url.hostname) || /(^|\.)(localhost|local|internal)$/u.test(url.hostname)) return null;
+    const production = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/u, "") === "https://app.aioboost.jp";
+    const path = production ? "/v1/air-regi-production" : "/v1/air-regi";
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== path || !url.hostname.includes(".") || /^[\d.:\[\]]+$/u.test(url.hostname) || /(^|\.)(localhost|local|internal)$/u.test(url.hostname)) return null;
     return { url: url.toString(), secret };
   } catch { return null; }
 }
