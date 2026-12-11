@@ -7,17 +7,18 @@ import { getAirRegiAdapter, requireAirRegiAdapter } from "./adapter";
 import type { AirRegiAdapter, AirRegiCredentials } from "./contracts";
 import { encryptAirRegiCredentials, decryptAirRegiCredentials } from "./secrets";
 import { validateAirRegiPage } from "./normalize";
-import { AirRegiBridgeError, airRegiTestStoreIds } from "./bridge";
+import { AirRegiBridgeError, airRegiScope } from "./bridge";
 
 type Database = NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
 export type AirRegiConnectionView = {
   id: string; external_store_name: string; status: string; revision: number;
   last_success_at: string | null; archived_at: string | null; last_error_code: string | null;
   watermark: string | null; cursor: string | null;
+  history_gap_count: number; last_gap_from: string | null; last_gap_until: string | null;
 };
 const uuid = z.string().uuid();
 const identity = z.object({ externalStoreId: z.string().min(1).max(160), name: z.string().min(1).max(300) }).strict();
-const viewFields = "id,external_store_name,status,revision,last_success_at,archived_at,last_error_code,watermark,cursor";
+const viewFields = "id,external_store_name,status,revision,last_success_at,archived_at,last_error_code,watermark,cursor,history_gap_count,last_gap_from,last_gap_until";
 
 async function ownerContext(storeId: string) {
   uuid.parse(storeId);
@@ -31,6 +32,17 @@ async function ownerContext(storeId: string) {
   return { store, access, db };
 }
 
+export function airRegiReadyForStore(storeId: string) {
+  return getAirRegiAdapter() !== null && airRegiScope().storeIds.includes(storeId);
+}
+
+function assertPaired(storeId: string, external: string) {
+  const scope = airRegiScope();
+  if (!scope.storeIds.includes(storeId) || (scope.external && scope.external !== external)) {
+    throw new AirRegiBridgeError("store_mismatch");
+  }
+}
+
 export async function getAirRegiSettings(storeId: string) {
   const { db } = await ownerContext(storeId);
   const { data, error } = await db.from("air_regi_connections").select(viewFields).eq("store_id", storeId).maybeSingle();
@@ -38,22 +50,25 @@ export async function getAirRegiSettings(storeId: string) {
   const coverage = await db.from("sales_transactions").select("id", { count: "exact", head: true }).eq("store_id", storeId).eq("channel", "air_regi")
     .eq("source_metadata->>financial_details_status", "unconfirmed");
   if (coverage.error) throw new Error("Airレジの税額確認状況を取得できません。");
-  return { ready: getAirRegiAdapter() !== null && airRegiTestStoreIds().includes(storeId), connection: data as AirRegiConnectionView | null, unconfirmedCount: coverage.count ?? 0 };
+  return { ready: airRegiReadyForStore(storeId), connection: data as AirRegiConnectionView | null, unconfirmedCount: coverage.count ?? 0 };
 }
 
 export async function probeAirRegi(storeId: string, credentials: AirRegiCredentials) {
   await ownerContext(storeId); // Authorize before transferring credentials.
-  if (!airRegiTestStoreIds().includes(storeId)) throw new Error("Airレジ接続は検証店舗限定です。");
-  return identity.parse(await requireAirRegiAdapter().probe(credentials, AbortSignal.timeout(20_000)));
+  if (!airRegiScope().storeIds.includes(storeId)) throw new Error("この店舗のAirレジ接続は準備中です。");
+  const verified = identity.parse(await requireAirRegiAdapter().probe(credentials, AbortSignal.timeout(20_000)));
+  assertPaired(storeId, verified.externalStoreId);
+  return verified;
 }
 
 /** Re-probe on commit; a client-provided identity is not proof of ownership. */
 export async function connectAirRegi(storeId: string, credentials: AirRegiCredentials, confirmedExternalStoreId: string) {
   const { db, access, store } = await ownerContext(storeId);
-  if (!airRegiTestStoreIds().includes(storeId)) throw new Error("Airレジ接続は検証店舗限定です。");
+  if (!airRegiScope().storeIds.includes(storeId)) throw new Error("この店舗のAirレジ接続は準備中です。");
   const adapter = requireAirRegiAdapter(); // Gate before any credential transfer.
   const ciphertext = encryptAirRegiCredentials(credentials, store.organization_id, storeId);
   const verified = identity.parse(await adapter.probe(credentials, AbortSignal.timeout(20_000)));
+  assertPaired(storeId, verified.externalStoreId);
   if (verified.externalStoreId !== confirmedExternalStoreId) throw new Error("Airレジの店舗が一致しません。接続先を確認してください。");
   const { error } = await db.rpc("save_air_regi_connection", {
     p_actor: access.userId, p_store: storeId, p_external: verified.externalStoreId,
@@ -71,7 +86,7 @@ export async function transitionAirRegi(storeId: string, id: string, action: str
   z.number().int().positive().parse(revision);
   if (action === "resume") {
     requireAirRegiAdapter();
-    if (!airRegiTestStoreIds().includes(storeId)) throw new Error("Airレジ接続は検証店舗限定です。");
+    if (!airRegiScope().storeIds.includes(storeId)) throw new Error("この店舗のAirレジ接続は準備中です。");
   }
   const { error } = await db.rpc("transition_air_regi_connection", {
     p_actor: access.userId, p_store: storeId, p_id: id, p_action: action, p_revision: revision
@@ -92,12 +107,13 @@ export async function syncAirRegiConnection(db: Database, adapter: AirRegiAdapte
   };
   try {
     if (connection.interval_seconds < adapter.minimumIntervalSeconds) throw new Error("invalid_provider_data");
+    assertPaired(connection.store_id, connection.external_store_id);
     const credentials = decryptAirRegiCredentials(connection.encrypted_credentials, connection.organization_id, connection.store_id);
     const input = await adapter.readPage({ credentials, externalStoreId: connection.external_store_id, cursor: connection.cursor, watermark: connection.watermark, signal: AbortSignal.timeout(20_000) });
     const page = validateAirRegiPage(input, connection.external_store_id, connection.cursor, connection.watermark);
-    const result = await db.rpc("apply_air_regi_page_v2", {
+    const result = await db.rpc("apply_air_regi_page_v3", {
       p_id: id, p_lease: connection.lease_id, p_external: page.externalStoreId,
-      p_transactions: page.transactions, p_cursor: page.nextCursor, p_watermark: page.watermark
+      p_transactions: page.transactions, p_cursor: page.nextCursor, p_watermark: page.watermark, p_gap: page.historyGap ?? null
     });
     if (result.error) throw new Error("sync_failed");
     return { status: "synced" as const, ...(result.data as { changed: number; has_more: boolean }) };
@@ -113,7 +129,7 @@ export async function syncAirRegiConnection(db: Database, adapter: AirRegiAdapte
 
 export async function runAirRegiSync() {
   const adapter = getAirRegiAdapter();
-  const allowed = airRegiTestStoreIds();
+  const allowed = airRegiScope().storeIds;
   if (!adapter || !allowed.length) return { status: "awaiting_connection_setup", synced: 0 }; // No DB or secret reads.
   const db = createSupabaseAdminClient();
   if (!db) throw new Error("sync_database_unavailable");

@@ -33,7 +33,12 @@ export function projectAirRegiTransaction(transaction: AirRegiTransaction) {
     net_amount: transaction.taxMinor === null ? null : (transaction.amountMinor - transaction.taxMinor) * sign,
     payment_method: transaction.paymentMethod,
     source_metadata: { air_regi_state: transaction.kind, source_revision_at: transaction.revisionAt, ...("detailsStatus" in transaction ? { financial_details_status: transaction.detailsStatus, financial_review_reason: transaction.reviewReason } : {}) },
-    items: transaction.items.map(item => ({
+    items: "grossItems" in transaction ? transaction.grossItems.map(item => ({
+      external_item_id: item.sourceItemId, item_name: item.name, category_name: item.category,
+      quantity: item.quantity * sign, unit_price: item.unitPriceMinor,
+      total_amount: item.amountMinor * sign, tax_amount: null, discount_amount: 0,
+      source_metadata: { air_regi_state: transaction.kind, air_regi_gross_only: true }
+    })) : transaction.items.map(item => ({
       external_item_id: item.sourceItemId, item_name: item.name, category_name: item.category,
       quantity: item.quantity * sign, unit_price: item.unitPriceMinor,
       total_amount: item.amountMinor * sign, tax_amount: item.taxMinor * sign, discount_amount: item.discountMinor * sign,

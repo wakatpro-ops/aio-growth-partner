@@ -8,9 +8,22 @@ const workdir = process.env.AIRREGI_STAGING_CLI_DIR;
 assert(workdir && readFileSync(resolve(workdir,'supabase/.temp/project-ref'),'utf8').trim()==='zlqqjifitnvorudxbepy', 'Only designated existing staging allowed');
 const migration=readFileSync(new URL('../supabase/migrations/202611020001_airregi_partial_financial_details.sql',import.meta.url),'utf8');
 assert(/^begin;$/m.test(migration) && /^commit;\s*$/m.test(migration));
-const tests=readFileSync(new URL('./test-airregi-financial-staging.sql',import.meta.url),'utf8');
+const withItems=process.argv.includes('--items-rollback');
+const itemsMigration=withItems?readFileSync(new URL('../supabase/migrations/202612110001_airregi_item_recovery.sql',import.meta.url),'utf8'):'';
+const tests=readFileSync(new URL('./test-airregi-financial-staging.sql',import.meta.url),'utf8')
+  +(withItems?'\n'+readFileSync(new URL('./test-airregi-items.sql',import.meta.url),'utf8'):'');
 assert(!/\b(?:commit|rollback)\s*;/i.test(tests), 'Test file may not commit or end its transaction');
-const query='begin;\n'+(process.argv.includes('--existing-schema')?'':migration.replace(/^begin;$/m,'').replace(/^commit;\s*$/m,''))+'\n'+tests+'\nrollback;';
+const prerequisites=process.argv.includes('--include-cutover')?[
+  readFileSync(new URL('../supabase/migrations/202610280001_airregi_connection_errors.sql',import.meta.url),'utf8'),
+  readFileSync(new URL('../supabase/migrations/202610280002_airregi_import_cutover_guard.sql',import.meta.url),'utf8')
+]:[];
+const ddl=[...prerequisites,...(process.argv.includes('--existing-schema')?[]:[migration]),...(withItems?[itemsMigration]:[])].map(sql=>{
+  assert(/^begin;$/m.test(sql) && /^commit;\s*$/m.test(sql));
+  const body=sql.replace(/^begin;$/m,'').replace(/^commit;\s*$/m,'');
+  assert(!/\b(?:commit|rollback)\s*;/i.test(body));
+  return body;
+}).join('\n');
+const query="begin;\nset local lock_timeout='2s'; set local statement_timeout='20s'; set local plpgsql.check_asserts=on;\n"+ddl+'\n'+tests+'\nrollback;';
 // No credentials in source, arguments, files or output. A failed assertion also
 // aborts the one transaction, including DDL. No provider or real-store access.
 try {

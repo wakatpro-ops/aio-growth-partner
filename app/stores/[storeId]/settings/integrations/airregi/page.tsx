@@ -48,13 +48,20 @@ export default async function AirRegiSettingsPage({ params, searchParams }: {
     {ready && !connection?.archived_at ? connection?.status === "active" ? <details className="card"><summary>接続情報を更新する</summary><AirRegiConnectForm key={storeId} storeId={storeId} storeName={store.name} action={connectAirRegiAction} /></details> : <section className="card"><AirRegiConnectForm key={storeId} storeId={storeId} storeName={store.name} action={connectAirRegiAction} /></section> : null}
     {connection && !connection.archived_at ? <section className="card">
       <h2>この店舗の接続</h2>
+      {connection.last_gap_from && connection.last_gap_until ? <p role="status" className="notice">
+        取得期限を超えた期間が{connection.history_gap_count}件あります。直近の未取得期間（更新日時・日本時間）：
+        {new Date(connection.last_gap_from).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })} から
+        {new Date(connection.last_gap_until).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })} まで。
+        この期間の売上をゼロとは判断できません。補完する前にAIOb運営へご相談ください。
+      </p> : null}
+      <p className="muted">会計と税込合計が一致した商品明細を表示します。割引などで内訳を確認できない場合も、会計の合計は売上に含めます。</p>
       {unconfirmedCount > 0 ? <p role="status" className="notice">税額の確認待ちが{unconfirmedCount}件あります。税込売上は反映済みです。税額・税抜金額・値引きは推測せず未確認とし、会計ソフト用の出力は保留しています。</p> : null}
       {connection.last_error_code ? <p role="alert" className="notice danger">{syncErrors[connection.last_error_code] ?? "取り込みを確認できませんでした。売上履歴は残っています。時間をおいても直らない場合はAIOb運営へお問い合わせください。"}</p> : null}
       <dl className="definition-list">
         <div><dt>Airレジ店舗</dt><dd>{connection.external_store_name}</dd></div>
         <div><dt>状態</dt><dd>{!ready ? "保存済み・同期は準備中" : connection.status === "active" ? "自動同期中" : connection.status === "error" ? "同期の確認が必要" : "停止中"}</dd></div>
         <div><dt>最終取り込み</dt><dd>{connection.last_success_at ? new Date(connection.last_success_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" }) : "まだ取り込んでいません"}</dd></div>
-        <div><dt>取り込み状況</dt><dd>{connection.cursor ? "過去の売上を順に取り込んでいます" : connection.watermark ? "差分を確認します" : "初回の取り込み待ち"}</dd></div>
+        <div><dt>取り込み状況</dt><dd>{connection.cursor ? "履歴の取り込みは未完了です" : connection.watermark ? "差分を確認します" : "初回の取り込み待ち"}</dd></div>
       </dl>
       <div className="actions-row">
         {connection.status === "active" || connection.status === "error" ? <form action={transitionAirRegiAction.bind(null, storeId, connection.id, "pause", connection.revision)}><PendingSubmitButton className="button secondary">自動同期を停止</PendingSubmitButton></form> : ready ? <form action={transitionAirRegiAction.bind(null, storeId, connection.id, "resume", connection.revision)}><PendingSubmitButton>自動同期を再開</PendingSubmitButton></form> : null}

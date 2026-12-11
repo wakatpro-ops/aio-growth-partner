@@ -1,3 +1,4 @@
+import { airRegiReadyForStore } from "@/lib/airregi/service";
 import Link from "next/link";
 import { AppShell } from "@/components/layout/app-shell";
 import { StoreBusinessNav } from "@/components/phase2/store-business-nav";
@@ -13,6 +14,7 @@ export default async function StoreIntegrationsPage({ params }: { params: Promis
   const store = await getStore(storeId);
   const industry = getIndustryConfig(store.industry_type_key);
   const mayConnectPOS = await canManageOrganization(store.organization_id);
+  const airRegiReady = mayConnectPOS && airRegiReadyForStore(store.id);
   const [stripe, freee] = await Promise.all([
     getStorePaymentIntegration(store.id, "stripe"),
     getStoreAccountingIntegration(store.id, "freee")
@@ -35,9 +37,9 @@ export default async function StoreIntegrationsPage({ params }: { params: Promis
         </article> : null}
         {mayConnectPOS ? <article className="card">
           <h3>Airレジ売上連携</h3>
-          <p>今のレジを使い続けながら、売上を自動で取り込む連携を準備しています。</p>
-          <p><span className="badge">接続準備中</span></p>
-          <Link className="button secondary" href={`/stores/${store.id}/settings/integrations/airregi`}>準備状況を確認</Link>
+          <p>Airレジの売上と、会計に一致した商品明細を読み取り専用で取り込みます。</p>
+          <p><span className="badge">{airRegiReady ? "読み取り専用" : "接続準備中"}</span></p>
+          <Link className="button secondary" href={`/stores/${store.id}/settings/integrations/airregi`}>{airRegiReady ? "Airレジの接続を確認" : "準備状況を確認"}</Link>
         </article> : null}
         <article className="card">
           <h3>予約サービス連携</h3>

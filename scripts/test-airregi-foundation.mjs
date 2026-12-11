@@ -44,6 +44,26 @@ assert.equal(financial.addKnownFinancialAmount(0,100),100);
 assert.throws(()=>financial.requireKnownSalesTax([{tax_amount:null,net_amount:null}]),/確認待ち/);
 financial.requireKnownSalesTax([{tax_amount:0,net_amount:0}]);
 const page = { externalStoreId:'synthetic:store-1',transactions:[sale],nextCursor:null,watermark:'2026-10-14T09:00:00Z' };
+const grossItems = [
+  { sourceItemId:"b", name:"商品B", quantity:2, category:null, unitPriceMinor:350, amountMinor:700 },
+  { sourceItemId:"a", name:"商品A", quantity:1, category:null, unitPriceMinor:400, amountMinor:400 }
+];
+const itemized = { ...sale, items:[], grossItems };
+const gap = { from:'2026-07-01T00:00:00Z', until:'2026-08-01T00:00:00Z' };
+const recovering = { ...page, watermark:null, nextCursor:'new', historyGap:gap, transactions:[itemized] };
+const verified = normalize.validateAirRegiPage(recovering,page.externalStoreId,'old',null).transactions[0];
+assert.deepEqual(verified.grossItems.map(i=>i.name),['商品A','商品B']);
+assert(!contracts.transactionSchema.safeParse(itemized).success,'other POS protocols remain strict');
+const refund = normalize.projectAirRegiTransaction({...verified,kind:'refund'});
+assert.deepEqual(refund.items.map(i=>[i.quantity,i.total_amount,i.tax_amount]),[[-1,-400,null],[-2,-700,null]]);
+assert.equal(refund.tax_amount,-100);
+for(const bad of [{kind:'void'},{items:sale.items},{discountMinor:5},{taxMinor:2000},{adjustmentMinor:1},
+  {grossItems:[]},{grossItems:[grossItems[0]]},{grossItems:[grossItems[0],{...grossItems[1],sourceItemId:'b'}]},
+  {grossItems:[grossItems[0],{...grossItems[1],quantity:2}]},{grossItems:[grossItems[0],{...grossItems[1],taxMinor:0}]}]) {
+  assert(!contracts.pageSchema.safeParse({...recovering,transactions:[{...itemized,...bad}]}).success);
+}
+assert(!contracts.pageSchema.safeParse({...recovering,nextCursor:null}).success);
+assert(!contracts.pageSchema.safeParse({...recovering,historyGap:{...gap,from:gap.until}}).success);
 assert.equal(normalize.projectAirRegiTransaction(sale).gross_amount,1100);
 assert.equal(normalize.projectAirRegiTransaction({...sale,kind:'refund'}).gross_amount,-1100);
 assert.equal(normalize.projectAirRegiTransaction({...sale,kind:'void'}).gross_amount,0);
@@ -66,12 +86,12 @@ assert.equal(normalize.transactionFingerprint(sale),normalize.transactionFingerp
 assert.equal(normalize.validateAirRegiPage({...page,nextCursor:'next'},page.externalStoreId,'previous','2026-10-14T09:00:00+00:00').nextCursor,'next','equivalent DB/provider timestamps');
 process.env.AIRREGI_TOKEN_ENCRYPTION_KEY='synthetic-only-32-character-test-key-not-a-real-secret';
 const credentials={apiKey:'synthetic-key',apiToken:'synthetic-token'};
-const cipher=secrets.encryptAirRegiCredentials(credentials,'org-1','store-1');
+const cipher=secrets.encryptAirRegiCredentials(credentials,'org-1','11111111-1111-4111-8111-111111111111');
 assert(!cipher.includes(credentials.apiKey));
-assert.deepEqual(secrets.decryptAirRegiCredentials(cipher,'org-1','store-1'),credentials);
-assert.throws(()=>secrets.decryptAirRegiCredentials(cipher,'org-2','store-1'));
+assert.deepEqual(secrets.decryptAirRegiCredentials(cipher,'org-1','11111111-1111-4111-8111-111111111111'),credentials);
+assert.throws(()=>secrets.decryptAirRegiCredentials(cipher,'org-2','11111111-1111-4111-8111-111111111111'));
 assert.throws(()=>secrets.decryptAirRegiCredentials(cipher,'org-1','store-2'));
-assert.throws(()=>secrets.decryptAirRegiCredentials(cipher.slice(0,-8)+'tampered','org-1','store-1'));
+assert.throws(()=>secrets.decryptAirRegiCredentials(cipher.slice(0,-8)+'tampered','org-1','11111111-1111-4111-8111-111111111111'));
 assert.equal(adapter.getAirRegiAdapter(),null);
 assert.throws(()=>adapter.requireAirRegiAdapter());
 assert.deepEqual(await service.runAirRegiSync(),{status:'awaiting_connection_setup',synced:0});
@@ -81,9 +101,14 @@ const uncertainFacts=aiRules.salesFacts([{business_date:'2026-10-13',gross_amoun
 assert.equal(uncertainFacts.total,1100); assert.equal(uncertainFacts.financialDetailsUnconfirmedCount,1);
 assert.match(uncertainFacts.financialDetailsNote,/推測/);
 assert.match(aiKnowledge.pageKnowledge({area:'settings',pathname:'/stores/synthetic/settings/integrations/airregi'}).guidance,/実接続・自動取込を利用できない/);
-let storedCode;
+process.env.AIRREGI_TEST_STORE_IDS='11111111-1111-4111-8111-111111111111';
+process.env.NEXT_PUBLIC_APP_URL='https://staging.aioboost.jp';
+delete process.env.AIRREGI_PILOT_STORE_ID;
+delete process.env.AIRREGI_PILOT_EXTERNAL_ID;
+let storedCode, savedPage;
 const db={rpc:async(name,args)=>{
-  if(name==='claim_air_regi_sync') return {data:{id:'c',organization_id:'org-1',store_id:'store-1',external_store_id:page.externalStoreId,encrypted_credentials:cipher,lease_id:'lease',cursor:null,watermark:null,interval_seconds:60},error:null};
+  if(name==='claim_air_regi_sync') return {data:{id:'c',organization_id:'org-1',store_id:'11111111-1111-4111-8111-111111111111',external_store_id:page.externalStoreId,encrypted_credentials:cipher,lease_id:'lease',cursor:null,watermark:null,interval_seconds:60},error:null};
+  if(name==='apply_air_regi_page_v3'){savedPage=args;return {data:{changed:0,itemized:1,has_more:true},error:null};}
   if(name==='fail_air_regi_sync'){storedCode=args.p_code;return {error:null};}
   throw new Error('Invalid data must not be applied');
 }};
@@ -91,4 +116,11 @@ assert.equal((await service.syncAirRegiConnection(db,{specificationVersion:'synt
 assert.equal(storedCode,'store_mismatch');
 await service.syncAirRegiConnection(db,{specificationVersion:'synthetic-v1',minimumIntervalSeconds:60,readPage:async()=>{throw new Error('contains synthetic-token');}},'c');
 assert.equal(storedCode,'sync_failed');
+assert.equal(savedPage,undefined);
+const sync=await service.syncAirRegiConnection(db,{specificationVersion:'synthetic-v1',minimumIntervalSeconds:60,readPage:async()=>recovering},'c');
+assert.equal(sync.itemized,1);
+assert.deepEqual(savedPage.p_transactions,[verified]);
+assert.equal(savedPage.p_watermark,null);
+assert.equal(savedPage.p_cursor,'new');
+assert.equal(Date.parse(savedPage.p_gap.until),Date.parse(gap.until));
 console.log('PASS Airレジ canonical validation, sale/refund/void, business date, cursor, reconciliation, tenant-bound encryption, disabled production adapter, sanitized errors');

@@ -53,6 +53,6 @@ export function AirRegiConnectForm({ storeId, storeName, action }: {
       {error ? <p className="notice danger" role="alert">{error}</p> : null}
       <button className="button" type="submit" disabled={pending || Boolean(verified && (!confirmed || !noOverlap))}>{pending ? "接続を確認しています…" : verified ? "この店舗に接続" : "接続先を確認"}</button>
     </fieldset>
-    <p className="muted">最初は過去の売上を順に取り込み、その後は差分を確認します。レジの書き換え・決済・返金操作は行いません。商品マスターと勤怠は連携対象外です。</p>
+    <p className="muted">直近の更新分を先に取り込み、取得できる過去分を順に確認します。会計の税込合計と照合できた商品明細だけを表示します。レジの書き換え・決済・返金操作は行いません。商品マスターと勤怠は連携対象外です。</p>
   </form>;
 }

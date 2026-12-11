@@ -632,6 +632,9 @@ async function importSaleGroup(supabase: SupabaseClient, store: Store, job: Unif
       reservation_channels: [...new Set(prepared.map((entry) => valueText(entry.data.reservation_channel, 200)).filter(Boolean))]
     }
   }).select("id").single();
+  if (error?.message.includes("air_regi_existing_sales_review_required")) {
+    throw new Error("Airレジの同期対象と重なる可能性があるため、この売上は登録していません。取り込み期間を確認してください。");
+  }
   if (error || !transaction) throw new Error(error?.message ?? "売上を保存できませんでした。");
   const items = await Promise.all(prepared.map(async (entry) => {
     const item = await findItem(supabase, store.id, entry.data);

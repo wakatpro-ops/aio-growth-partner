@@ -5,12 +5,29 @@ import type { AirRegiAdapter } from "./contracts";
 // The provider-specific wire adapter stays in a private, fixed-egress worker.
 // Only AIOb's existing canonical representation crosses this boundary.
 const identity = z.object({ externalStoreId: z.string().min(1).max(160), name: z.string().min(1).max(300) }).strict();
-const protocolVersion = "aiob-pos-v2";
+const protocolVersion = "aiob-pos-v3";
 export function airRegiTestStoreIds() {
   const values = (process.env.AIRREGI_TEST_STORE_IDS ?? "").split(",").map(value => value.trim()).filter(Boolean);
   if (values.length > 20 || values.some(value => !z.string().uuid().safeParse(value).success)) return [];
   return [...new Set(values)];
 }
+// Production is a single, explicitly paired pilot. Never fall back to the
+// staging allowlist on the production site or when pilot settings are partial.
+export function airRegiScope() {
+  const app = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/u, "");
+  const internal = process.env.AIRREGI_PILOT_STORE_ID?.trim();
+  const external = process.env.AIRREGI_PILOT_EXTERNAL_ID?.trim();
+  const closed = { storeIds: [] as string[], external: null };
+  if (app === "https://app.aioboost.jp" || internal || external) {
+    if (app !== "https://app.aioboost.jp" || process.env.VERCEL_ENV !== "production" ||
+        process.env.AIRREGI_TEST_STORE_IDS?.trim() || !internal || !z.string().uuid().safeParse(internal).success ||
+        !external || !/^[a-zA-Z0-9_-]{1,160}$/u.test(external)) return closed;
+    return { storeIds: [internal], external };
+  }
+  if (process.env.VERCEL_ENV === "production" && app !== "https://staging.aioboost.jp") return closed;
+  return { storeIds: airRegiTestStoreIds(), external: null };
+}
+
 export class AirRegiBridgeError extends Error {
   constructor(public readonly code: "authentication_required" | "ip_not_registered" | "rate_limited" | "accounting_review_required" | "history_expired" | "store_mismatch" | "sync_failed") {
     super(code);
@@ -68,6 +85,7 @@ export function createAirRegiBridge(): AirRegiAdapter | null {
     }
   }
   return {
+    // Stored credential/checkpoint binding is unchanged; wire protocol is v3.
     specificationVersion: "airregi-private-bridge-v2",
     minimumIntervalSeconds: 300,
     async probe(credentials, signal) { return identity.parse(await call("probe", { credentials }, signal)); },

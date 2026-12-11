@@ -29,12 +29,13 @@ function load(file) {
 const bridge=load('lib/airregi/bridge.ts'),adapter=load('lib/airregi/adapter.ts'),service=load('lib/airregi/service.ts');
 const actions=load('app/stores/[storeId]/settings/integrations/airregi/actions.ts');
 const keys=['AIRREGI_ENABLED','AIRREGI_EGRESS_APPROVED','AIRREGI_BRIDGE_URL','AIRREGI_BRIDGE_AUTH_SECRET','AIRREGI_TOKEN_ENCRYPTION_KEY','AIRREGI_TEST_STORE_IDS'];
-const before=Object.fromEntries(keys.map(k=>[k,process.env[k]])), originalFetch=globalThis.fetch;
+const envKeys=[...keys,'NEXT_PUBLIC_APP_URL','VERCEL_ENV','AIRREGI_PILOT_STORE_ID','AIRREGI_PILOT_EXTERNAL_ID'];
+const before=Object.fromEntries(envKeys.map(k=>[k,process.env[k]])), originalFetch=globalThis.fetch;
 const config={AIRREGI_ENABLED:'true',AIRREGI_EGRESS_APPROVED:'true',AIRREGI_BRIDGE_URL:'https://pos-worker.example.test/v1/air-regi',AIRREGI_BRIDGE_AUTH_SECRET:'synthetic-bridge-secret-'.repeat(3),AIRREGI_TOKEN_ENCRYPTION_KEY:'synthetic-encryption-key-'.repeat(3),AIRREGI_TEST_STORE_IDS:'11111111-1111-4111-8111-111111111111'};
 const credentials={apiKey:'synthetic-key',apiToken:'synthetic-token'},storeId='11111111-1111-4111-8111-111111111111';
-const response=data=>new Response(JSON.stringify({protocolVersion:'aiob-pos-v2',data}),{headers:{'content-type':'application/json'}});
+const response=data=>new Response(JSON.stringify({protocolVersion:'aiob-pos-v3',data}),{headers:{'content-type':'application/json'}});
 try {
-  for(const k of keys)delete process.env[k];assert.equal(adapter.getAirRegiAdapter(),null);
+  for(const k of envKeys)delete process.env[k];assert.equal(adapter.getAirRegiAdapter(),null);
   Object.assign(process.env,config);
   for(const k of keys.filter(k=>k!=='AIRREGI_TEST_STORE_IDS')) {delete process.env[k];assert.equal(adapter.getAirRegiAdapter(),null,`missing ${k} must stay disabled`);process.env[k]=config[k];}
   process.env.AIRREGI_TEST_STORE_IDS='invalid';assert.deepEqual(bridge.airRegiTestStoreIds(),[]);Object.assign(process.env,config);
@@ -47,13 +48,13 @@ try {
   await a.probe(credentials,AbortSignal.timeout(1000));
   assert.equal(requests[0].url,config.AIRREGI_BRIDGE_URL);assert.equal(requests[0].options.redirect,'error');assert.equal(requests[0].options.cache,'no-store');
   assert.equal(requests[0].options.headers.authorization,`Bearer ${config.AIRREGI_BRIDGE_AUTH_SECRET}`);
-  assert.equal(JSON.parse(requests[0].options.body).protocolVersion,'aiob-pos-v2');
+  assert.equal(JSON.parse(requests[0].options.body).protocolVersion,'aiob-pos-v3');
   assert(!requests[0].url.includes(credentials.apiToken));
   for(const factory of [()=>new Response('private html',{headers:{'content-type':'text/html'}}),()=>new Response('private-error',{status:502,headers:{'content-type':'application/json'}}),()=>response('bad identity'),()=>new Response(JSON.stringify({protocolVersion:'wrong',data:{}}),{headers:{'content-type':'application/json'}}),()=>new Response('x'.repeat(2*1024*1024+1),{headers:{'content-type':'application/json'}})]) {
     globalThis.fetch=async()=>factory();
     await assert.rejects(()=>a.probe(credentials,AbortSignal.timeout(1000)));
   }
-  globalThis.fetch=async()=>new Response(JSON.stringify({protocolVersion:'aiob-pos-v2',error:'authentication_required'}),{status:502,headers:{'content-type':'application/json'}});
+  globalThis.fetch=async()=>new Response(JSON.stringify({protocolVersion:'aiob-pos-v3',error:'authentication_required'}),{status:502,headers:{'content-type':'application/json'}});
   await assert.rejects(()=>a.probe(credentials,AbortSignal.timeout(1000)),error=>error instanceof bridge.AirRegiBridgeError&&error.code==='authentication_required');
   globalThis.fetch=async()=>{throw new Error('private upstream '+credentials.apiToken);};
   await assert.rejects(()=>a.probe(credentials,AbortSignal.timeout(1000)),error=>error.message==='sync_failed'&&!JSON.stringify(error).includes(credentials.apiToken));
@@ -71,6 +72,23 @@ try {
   const rejected=await actions.connectAirRegiAction(storeId,form);assert(rejected.error);assert.equal(saved.length,1,'UI consent cannot be bypassed by direct server action');
   form.set('consent','yes');assert((await actions.connectAirRegiAction(storeId,form)).error);assert.equal(saved.length,1);
   form.set('noOverlap','yes');assert.deepEqual(await actions.connectAirRegiAction(storeId,form),{connected:true});assert.equal(saved.length,2);
+  process.env.NEXT_PUBLIC_APP_URL='https://app.aioboost.jp';
+  process.env.VERCEL_ENV='production';
+  assert(!service.airRegiReadyForStore(storeId),'test list cannot enable production');
+  process.env.AIRREGI_PILOT_STORE_ID=storeId;
+  delete process.env.AIRREGI_TEST_STORE_IDS;
+  assert(!service.airRegiReadyForStore(storeId),'no partial pilot');
+  process.env.AIRREGI_PILOT_EXTERNAL_ID='different';
+  await assert.rejects(()=>service.probeAirRegi(storeId,credentials),/store_mismatch/);
+  await assert.rejects(()=>service.connectAirRegi(storeId,credentials,'synthetic-external'),/store_mismatch/);
+  assert.equal(saved.length,2);
+  process.env.AIRREGI_PILOT_EXTERNAL_ID='synthetic-external';
+  assert(service.airRegiReadyForStore(storeId));
+  assert(!service.airRegiReadyForStore('22222222-2222-4222-8222-222222222222'));
+  assert.equal((await service.probeAirRegi(storeId,credentials)).externalStoreId,'synthetic-external');
+  process.env.VERCEL_ENV='preview';assert(!service.airRegiReadyForStore(storeId));
+  process.env.VERCEL_ENV='production';process.env.NEXT_PUBLIC_APP_URL='https://staging.aioboost.jp';
+  assert(!service.airRegiReadyForStore(storeId),'pilot cannot run in staging');
   console.log('PASS disabled readiness gates, HTTPS/no redirects, bounded/sanitized responses, owner-before-transfer, explicit consent, re-probe and encrypted save');
 } finally {
   globalThis.fetch=originalFetch;
