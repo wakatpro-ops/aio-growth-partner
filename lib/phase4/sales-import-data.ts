@@ -1,6 +1,7 @@
 import "server-only";
 import { EFFECTIVE_POS_SALES_FILTER, posTransactionState } from "../pos/transaction-state";
 import { itemAmountDifference } from "../pos/item-coverage";
+import { addKnownFinancialAmount, financialDetailsUnconfirmed } from "../pos/financial-details";
 import { catalogueNeedsReview } from "@/lib/onboarding/menu-candidates";
 import { createHash } from "node:crypto";
 import { getCurrentUserAccess } from "@/lib/auth/server";
@@ -601,7 +602,9 @@ export async function executeImportJob(storeId: string, importJobId: string, opt
         organization_id: detail.job.organization_id, store_id: detail.job.store_id, import_job_id: detail.job.id,
         row_number: row.rowNumber, raw_row: parsed.rows[row.rowNumber - 2] ?? {},
         error_code: error?.code === "23505" ? "duplicate_row" : "insert_error",
-        error_message: error?.code === "23505" ? "重複する会計としてスキップしました。" : error?.message ?? "保存できませんでした。", suggested_fix: {}
+        error_message: error?.message.includes("air_regi_existing_sales_review_required")
+          ? "Airレジの同期対象と重なる可能性があるため、この売上は登録していません。取り込み期間を確認してください。"
+          : error?.code === "23505" ? "重複する会計としてスキップしました。" : error?.message ?? "保存できませんでした。", suggested_fix: {}
       })));
       continue;
     }
@@ -697,9 +700,11 @@ function buildSalesSummaryRows(
       };
       current.transaction_count = Number(current.transaction_count) + 1;
       current.gross_amount = Number(current.gross_amount) + amount;
-      current.discount_amount = Number(current.discount_amount) + Number(transaction.discount_amount ?? 0);
-      current.tax_amount = Number(current.tax_amount) + Number(transaction.tax_amount ?? 0);
-      current.net_amount = Number(current.net_amount) + Number(transaction.net_amount ?? 0);
+      current.discount_amount = addKnownFinancialAmount(current.discount_amount, transaction.discount_amount);
+      current.tax_amount = addKnownFinancialAmount(current.tax_amount, transaction.tax_amount);
+      current.net_amount = addKnownFinancialAmount(current.net_amount, transaction.net_amount);
+      const metadata = current.metadata as Record<string, unknown>;
+      metadata.financial_details_unconfirmed_count = Number(metadata.financial_details_unconfirmed_count ?? 0) + Number(financialDetailsUnconfirmed(transaction.source_metadata));
       summaries.set(key, current);
     }
   }
@@ -726,8 +731,8 @@ function buildSalesSummaryRows(
     current.quantity = Number(current.quantity) + Number(item.quantity ?? 0);
     current.gross_amount = Number(current.gross_amount) + Number(item.total_amount ?? 0);
     current.discount_amount = Number(current.discount_amount) + Number(item.discount_amount ?? 0);
-    current.tax_amount = Number(current.tax_amount) + Number(item.tax_amount ?? 0);
-    current.net_amount = Number(current.net_amount) + Number(item.total_amount ?? 0) - Number(item.tax_amount ?? 0);
+    current.tax_amount = addKnownFinancialAmount(current.tax_amount, item.tax_amount);
+    current.net_amount = addKnownFinancialAmount(current.net_amount, item.tax_amount == null ? null : Number(item.total_amount) - Number(item.tax_amount));
     summaries.set(key, current);
   }
 
@@ -785,13 +790,13 @@ export async function getSalesReport(storeId: string): Promise<SalesReport> {
   const supabase = createSupabaseAdminClient();
   if (!supabase) return emptyReport();
   const resolved = await resolveStoreForRead(supabase, storeId);
-  const [{ data, error: summaryError }, { data: transactionRows, count: storedTransactionCount, error: transactionError }, { count: unallocatedSquareCount, error: coverageError }] = await Promise.all([
+  const [{ data, error: summaryError }, { data: transactionRows, count: storedTransactionCount, error: transactionError }, { count: unallocatedPosCount, error: coverageError }] = await Promise.all([
     supabase.from("normalized_sales_summaries").select("*").eq("store_id", resolved.storeId),
     supabase.from("sales_transactions").select("organization_id", { count: "exact" }).eq("store_id", resolved.storeId).or(EFFECTIVE_POS_SALES_FILTER).limit(1),
     // Count missing allocations, even if opposite return/exchange amounts net
     // to zero. A head count avoids fetching an unbounded transaction history.
     supabase.from("sales_transactions").select("id,items:sales_transaction_items!left(id)", { count: "exact", head: true })
-      .eq("store_id", resolved.storeId).eq("channel", "square_pos").is("items", null).or(EFFECTIVE_POS_SALES_FILTER)
+      .eq("store_id", resolved.storeId).in("channel", ["square_pos", "air_regi"]).is("items", null).or(EFFECTIVE_POS_SALES_FILTER)
   ]);
   if (summaryError || transactionError || coverageError) {
     throw new Error(`売上レポートを取得できませんでした: ${summaryError?.message ?? transactionError?.message ?? coverageError?.message}`);
@@ -833,7 +838,8 @@ export async function getSalesReport(storeId: string): Promise<SalesReport> {
   const transactionCount = monthly.reduce((sum, row) => sum + Number(row.transaction_count ?? 0), 0);
 
   return {
-    itemBreakdownIncomplete: (unallocatedSquareCount ?? 0) > 0 || itemAmountDifference(totalSales, summaries.filter(row => row.summary_type === "item").map(row => Number(row.gross_amount ?? 0))) !== 0,
+    itemBreakdownIncomplete: (unallocatedPosCount ?? 0) > 0 || itemAmountDifference(totalSales, summaries.filter(row => row.summary_type === "item").map(row => Number(row.gross_amount ?? 0))) !== 0,
+    financialDetailsUnconfirmedCount: monthly.reduce((sum, row) => sum + Number((row.metadata as Record<string, unknown> | undefined)?.financial_details_unconfirmed_count ?? 0), 0),
     totalSales,
     transactionCount,
     averageTransactionAmount: transactionCount > 0 ? totalSales / transactionCount : 0,

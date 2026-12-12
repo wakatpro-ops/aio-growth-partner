@@ -106,6 +106,7 @@ export default async function SalesHubPage({ params, searchParams }: { params: P
         description="お店の変化をひと目で。書類や次の操作は、AIと一緒に準備できます。"
         action={<Link className="button" href={`/stores/${store.id}/data-imports/ai`}>売上・経費データを取り込む</Link>}
       />
+      {report && (report.financialDetailsUnconfirmedCount ?? 0) > 0 ? <p className="notice" role="status">税額の確認待ちが{report.financialDetailsUnconfirmedCount}件あります。税込売上はグラフに反映済みです。税額・税抜金額・値引きは未確認のため、会計ソフト用の出力は保留しています。</p> : null}
       <StoreBusinessNav store={store} />
 
       <SalesHubTabs
@@ -121,7 +122,7 @@ export default async function SalesHubPage({ params, searchParams }: { params: P
       {report ? <>
           <div className="visual-grid cols-2">
             <HorizontalBarChart
-              title={report.itemBreakdownIncomplete ? "商品別明細（返金・調整の未配分あり）" : "売上上位の商品・メニュー"}
+              title={report.itemBreakdownIncomplete ? "商品別明細（未確認の会計あり）" : "売上上位の商品・メニュー"}
               data={report.items.map((item) => ({ label: item.label, value: item.amount, displayValue: formatCurrency(item.amount), detail: `${(item.quantity ?? 0).toLocaleString("ja-JP")}件` }))}
               emptyMessage="商品・メニュー別に分類できる売上データがありません。"
             />
@@ -134,7 +135,7 @@ export default async function SalesHubPage({ params, searchParams }: { params: P
             />}
           </div>
           <p className="visual-guidance">グラフは取り込んだ実データだけを表示しています。未設定が多い場合は、次回の取り込みで支払方法の列を指定すると内訳が分かりやすくなります。</p>
-          {report.itemBreakdownIncomplete ? <p className="notice">商品別に割り振れない返金・調整などがあります{itemAmountDifference(report.totalSales, report.items.map(item => item.amount)) !== 0 ? `（差額 ${formatCurrency(itemAmountDifference(report.totalSales, report.items.map(item => item.amount)))}）` : ""}。売上合計には反映済みです。商品別のグラフ・表は分類できた明細だけのため、合計売上や確定した売れ筋順位とは区別してください。</p> : null}
+          {report.itemBreakdownIncomplete ? <p className="notice">商品明細が未確認の会計や、商品別に割り振れない返金・調整があります{itemAmountDifference(report.totalSales, report.items.map(item => item.amount)) !== 0 ? `（差額 ${formatCurrency(itemAmountDifference(report.totalSales, report.items.map(item => item.amount)))}）` : ""}。売上合計には反映済みです。商品別のグラフ・表は分類できた明細だけのため、合計売上や確定した売れ筋順位とは区別してください。</p> : null}
         </> : null}
 
       <section className="sales-hub-actions">
